@@ -9,5 +9,6 @@
  "reset_on_input": true,
  "dir": "%USERPROFILE%\\.dsh\\storages\\session_projcache\\sessions",
  "fish_enabled": true,
- "fish_dir": "D:\\path\\to\\大肥鱼工作台\\引擎数据\\.dsh\\storages\\session_projcache\\sessions"
+ "fish_dir": "D:\\path\\to\\大肥鱼工作台\\引擎数据\\.dsh\\storages\\session_projcache\\sessions",
+ "autostart": false
 }

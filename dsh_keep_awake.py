@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 """DSH 息屏守护
 
+v1.1.0
+
 有 DSH / 大肥鱼 任务在跑 -> 保持亮屏（阻止息屏/睡眠）；
 任务全部结束、并且用户没有在操作电脑、空闲满 N 分钟 -> 锁屏并按配置睡眠/休眠。
 
@@ -11,6 +13,8 @@
 
 行为要点：
   * 关闭窗口 = 收起到系统托盘，守护继续在后台运行；托盘右键菜单可重新打开 / 立即扫描 / 暂停 / 退出。
+  * 临时暂停：暂停 30 分钟后自动恢复（主界面按钮或托盘菜单）。
+  * 开机自启动：写入当前用户 HKCU Run（可在界面开关）。
   * 会话目录每 scan_minutes 分钟扫描一次（默认 5 分钟）。
   * 界面每秒只做一次极廉价的本地检查（GetLastInputInfo），不读磁盘；
     一旦发现键鼠有新操作，空闲倒计时立即重置（用户在用电脑就不会触发息屏）。
@@ -30,6 +34,10 @@ import threading
 import time
 from pathlib import Path
 
+APP_VERSION = "1.1.0"
+APP_TITLE = "DSH 息屏守护"
+REPO_URL = "https://github.com/junebaiyi/dsh-keep-awake"
+
 APP_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = APP_DIR / "dsh_keep_awake.config.json"
 LOG_PATH = APP_DIR / "dsh_keep_awake.log"
@@ -42,6 +50,7 @@ DEFAULT_FISH_SESSION_DIR = os.path.join(
     str(APP_DIR), "大肥鱼工作台", "引擎数据", ".dsh", "storages", "session_projcache", "sessions",
 )
 ACTIONS = ("睡眠", "休眠", "仅锁屏")
+PAUSE_MINUTES = 30
 USER_ACTIVE_SECONDS = 15.0   # 最近这么久内有键鼠操作 -> 显示“使用中”
 RESET_LOG_MIN_IDLE = 20.0    # 倒计时已经走了这么久，才记录“键鼠重置”日志（防刷屏）
 
@@ -240,6 +249,7 @@ def load_config() -> dict:
         "dir": DEFAULT_SESSION_DIR,
         "fish_enabled": True,
         "fish_dir": DEFAULT_FISH_SESSION_DIR,
+        "autostart": False,
     }
     try:
         data = json.loads(CONFIG_PATH.read_text(encoding="utf-8-sig"))
@@ -258,6 +268,7 @@ def load_config() -> dict:
     out["keep_busy"] = bool(out.get("keep_busy", True))
     out["auto_sleep"] = bool(out.get("auto_sleep", True))
     out["fish_enabled"] = bool(out.get("fish_enabled", True))
+    out["autostart"] = bool(out.get("autostart", False))
     out["reset_on_input"] = True
     return out
 
@@ -363,6 +374,53 @@ def _ensure_icon(force: bool = False):
         pass
 
 
+# ---------- 开机自启动（HKCU Run，无需管理员） ----------
+AUTOSTART_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+AUTOSTART_NAME = "DSHKeepAwake"
+
+
+def _autostart_command() -> str:
+    exe = Path(sys.executable)
+    if not getattr(sys, "frozen", False):
+        if exe.name.lower() == "python.exe":
+            cand = exe.with_name("pythonw.exe")
+            if cand.exists():
+                exe = cand
+        elif exe.name.lower() != "pythonw.exe":
+            cand = exe.with_name("pythonw.exe")
+            if cand.exists():
+                exe = cand
+    if getattr(sys, "frozen", False):
+        return '"%s"' % sys.executable
+    return '"%s" "%s"' % (str(exe), str(Path(__file__).resolve()))
+
+
+def _read_autostart() -> str:
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, AUTOSTART_KEY, 0, winreg.KEY_READ) as k:
+            val, _ = winreg.QueryValueEx(k, AUTOSTART_NAME)
+            return str(val)
+    except Exception:
+        return ""
+
+
+def set_autostart(enable: bool) -> bool:
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, AUTOSTART_KEY, 0, winreg.KEY_SET_VALUE) as k:
+            if enable:
+                winreg.SetValueEx(k, AUTOSTART_NAME, 0, winreg.REG_SZ, _autostart_command())
+            else:
+                try:
+                    winreg.DeleteValue(k, AUTOSTART_NAME)
+                except FileNotFoundError:
+                    pass
+        return True
+    except Exception:
+        return False
+
+
 # ---------- 系统托盘（pywin32 + Shell_NotifyIconW） ----------
 class _GUID(ctypes.Structure):
     _fields_ = [("Data1", ctypes.c_uint32), ("Data2", ctypes.c_uint16), ("Data3", ctypes.c_uint16),
@@ -392,11 +450,12 @@ class TrayIcon:
     WM_TRAY = 0x8000 + 17
     WM_SHOW = 0x8000 + 18
 
-    def __init__(self, icon_path, title, dispatch, enabled_getter):
+    def __init__(self, icon_path, title, dispatch, enabled_getter, pause_getter=None):
         self.icon_path = str(icon_path)
         self.title = title
         self.dispatch = dispatch
         self.enabled_getter = enabled_getter
+        self.pause_getter = pause_getter
         self.hwnd = None
         self._hicon = None
         self._thread = None
@@ -515,6 +574,8 @@ class TrayIcon:
             win32gui.AppendMenu(menu, win32con.MF_STRING, 2, "立即扫描")
             label = "暂停守护" if self.enabled_getter() else "恢复守护"
             win32gui.AppendMenu(menu, win32con.MF_STRING, 3, label)
+            pause_label = "取消暂停" if (self.pause_getter and self.pause_getter()) else "暂停 30 分钟"
+            win32gui.AppendMenu(menu, win32con.MF_STRING, 5, pause_label)
             win32gui.AppendMenu(menu, win32con.MF_SEPARATOR, 0, "")
             win32gui.AppendMenu(menu, win32con.MF_STRING, 4, "退出守护")
             try:
@@ -528,7 +589,7 @@ class TrayIcon:
                 win32gui.PostMessage(self.hwnd, win32con.WM_NULL, 0, 0)
             except Exception:
                 pass
-            mapping = {1: "show", 2: "scan", 3: "toggle", 4: "quit"}
+            mapping = {1: "show", 2: "scan", 3: "toggle", 4: "quit", 5: "pause"}
             if cmd in mapping:
                 self.dispatch(mapping[cmd])
         except Exception:
@@ -564,7 +625,7 @@ class TrayIcon:
 # ======================================================================
 class App:
     W = 1180
-    H = 800
+    H = 826
 
     def __init__(self, root):
         import tkinter as tk
@@ -613,6 +674,8 @@ class App:
         self._first_scan_done = False
         self._last_tip = ""
         self._last_tip_at = 0.0
+        self._pause_until = 0.0
+        self._pause_btn_state = None
         self._log_lines = []
         self._log_cache = {}
         self._gauge_key = None
@@ -657,6 +720,7 @@ class App:
         self.v_dir = tk.StringVar(value=str(c["dir"]))
         self.v_fish = tk.BooleanVar(value=bool(c["fish_enabled"]))
         self.v_fish_dir = tk.StringVar(value=str(c["fish_dir"]))
+        self.v_autostart = tk.BooleanVar(value=bool(c.get("autostart", False)))
         self.scan_every = self._read_scan_seconds()
 
         self._setup_window()
@@ -666,11 +730,18 @@ class App:
         self._save_config()
 
         # 托盘
-        self.tray = TrayIcon(ICON_PATH, "DSH 息屏守护", self.ui_queue.put, lambda: bool(self.enabled_now))
+        self.tray = TrayIcon(
+            ICON_PATH, "DSH 息屏守护", self.ui_queue.put,
+            lambda: bool(self.enabled_now),
+            pause_getter=lambda: bool(self._pause_until and time.time() < self._pause_until),
+        )
         self.tray_active = self.tray.start(timeout=3.0)
         if not self.tray_active:
             self._tick()
             self.root.after(400, lambda: self.log("[警告] 系统托盘初始化失败：%s" % (self.tray.err or "未知原因")))
+        if self.v_autostart.get() and _read_autostart() != _autostart_command():
+            if not set_autostart(True):
+                self.log("[警告] 开机自启动同步失败（无法写入当前用户启动项）")
         self.log("已启动 · 每 %d 分钟扫描 · 空闲 %d 分钟%s"
                  % (_to_int(self.v_scan.get(), 5, 1, 30), _to_int(self.v_minutes.get(), 10, 1, 600),
                     "锁屏+" + self.v_action.get()))
@@ -692,7 +763,7 @@ class App:
     # ------------------------------------------------------------------
     def _setup_window(self):
         root = self.root
-        root.title("DSH 息屏守护")
+        root.title("DSH 息屏守护 v%s" % APP_VERSION)
         root.configure(bg=C_BG0)
         try:
             root.resizable(False, False)
@@ -739,9 +810,9 @@ class App:
             (809, 90, 345, 162, 18),    # tile 2
             (450, 266, 345, 162, 18),   # tile 3
             (809, 266, 345, 162, 18),   # tile 4
-            (26, 442, 744, 330, 22),    # settings
-            (784, 442, 370, 132, 22),   # actions
-            (784, 586, 370, 186, 22),   # log
+            (26, 442, 744, 356, 22),    # settings
+            (784, 442, 370, 168, 22),   # actions
+            (784, 622, 370, 176, 22),   # log
         ]
 
     def _make_background(self):
@@ -1036,6 +1107,13 @@ class App:
                           smooth=True, splinesteps=36, fill=_mix_hex(base_hex, ACCENT, 0.14),
                           outline=_mix_hex(base_hex, ACCENT, 0.42))
         self._text(bx + 46, 34, "KEEP AWAKE", self.tkfont.Font(family=self.numf, size=8), ACCENT, anchor="center")
+        vx = bx + 92 + 10
+        ver_photo = self.ImageTk.PhotoImage(self._make_pill_photo(
+            "v" + APP_VERSION, INDIGO, self._bg_hex_at(vx + 22, 34), h=20, px=8, dot=False))
+        self._photos["ver_pill"] = ver_photo
+        cv.create_image(vx, 34, anchor="w", image=ver_photo, tags=("ver_link",))
+        cv.tag_bind("ver_link", "<Button-1>", lambda e: self.open_docs())
+        self._bind_hover("ver_link")
         self._text(86, 49, "任务在跑，屏幕不睡 · 全部结束，空闲到点自动锁屏休眠", self.f_sub, MUTED)
 
         # 右侧：状态药丸 + 标签 + 主开关
@@ -1210,14 +1288,14 @@ class App:
     def _build_settings(self):
         cv = self.cv
         tk = self.tk
-        sx, sy, sw, sh = 26, 442, 744, 330
+        sx, sy, sw, sh = 26, 442, 744, 356
         self._text(sx + 22, sy + 22, "守护规则", self.f_card_title, TEXT, anchor="w")
         self._text(sx + sw - 20, sy + 22, "更改即时生效并自动保存", self.f_small, DIM, anchor="e")
 
         lx, lright = sx + 22, 384
         rx, rright = 410, 750
         # 竖分隔线
-        cv.create_line(397, 496, 397, 646, fill="#1c2c47", width=1)
+        cv.create_line(397, 496, 397, 654, fill="#1c2c47", width=1)
 
         rows_cy = [512, 554, 596, 638]
         label_fill = "#d5e2f7"
@@ -1245,17 +1323,23 @@ class App:
         self._text(rx, rows_cy[2], "同时看护大肥鱼工作台", self.f_label, label_fill, anchor="w")
         self._place_switch("fish", self.v_fish, rright - 46, rows_cy[2] - 13,
                            "大肥鱼看护", self._on_fish_toggle)
-        self._text(rx, rows_cy[3], "用户使用电脑时自动停表", self.f_label, label_fill, anchor="w")
-        p = self.ImageTk.PhotoImage(self._make_pill_photo("始终开启", GREEN, CARD, h=24, px=11, dot=True))
+        self._text(rx, rows_cy[3], "开机自动启动", self.f_label, label_fill, anchor="w")
+        self._place_switch("autostart", self.v_autostart, rright - 46, rows_cy[3] - 13,
+                           "开机自启动", self._on_autostart_toggle)
+
+        # 提示行：键鼠停表始终开启
+        note_y = 678
+        self._text(lx, note_y, "键鼠操作自动重置计时，用户在用电脑时始终不触发休眠", self.f_small, DIM, anchor="w")
+        p = self.ImageTk.PhotoImage(self._make_pill_photo("自动停表 始终开启", GREEN, CARD, h=22, px=10, dot=True))
         self._photos["pill_always"] = p
-        cv.create_image(rright, rows_cy[3], anchor="e", image=p)
+        cv.create_image(rright, note_y, anchor="e", image=p)
 
         # 横分隔线
-        cv.create_line(sx + 22, 660, sx + sw - 20, 660, fill="#1c2c47", width=1)
+        cv.create_line(sx + 22, 700, sx + sw - 20, 700, fill="#1c2c47", width=1)
 
         # 会话目录
-        dir_rows = [(686, "大肥鱼会话目录", self.v_fish_dir, DEFAULT_FISH_SESSION_DIR, "fish"),
-                    (728, "DSH 会话目录", self.v_dir, DEFAULT_SESSION_DIR, "dir")]
+        dir_rows = [(726, "大肥鱼会话目录", self.v_fish_dir, DEFAULT_FISH_SESSION_DIR, "fish"),
+                    (768, "DSH 会话目录", self.v_dir, DEFAULT_SESSION_DIR, "dir")]
         for cy, label, var, default, key in dir_rows:
             self._text(sx + 22, cy, label, self.f_smallish, "#9db3d4", anchor="w")
             ent = tk.Entry(cv, textvariable=var, bg=SBG, fg=TEXT, insertbackground=TEXT, relief="flat",
@@ -1274,18 +1358,22 @@ class App:
     # ---------- 快捷操作 ----------
     def _build_actions(self):
         cv = self.cv
-        x, y, w, h = 784, 442, 370, 132
+        x, y, w, h = 784, 442, 370, 168
         self._text(x + 22, y + 22, "快捷操作", self.f_card_title, TEXT, anchor="w")
         self._place_button("scan", "立即扫描", x + 22, y + 44, 104, 38, "primary", self.force_scan)
         self._place_button("reset", "重置计时", x + 134, y + 44, 104, 38, "secondary", self.reset_idle)
         self._place_button("sleep", "立即锁屏休眠", x + 246, y + 44, 104, 38, "danger", self.manual_sleep)
-        self._text(x + 22, y + 116, "关闭窗口 = 收起到系统托盘，守护仍在后台继续运行",
+        self._place_button("pause", "暂停 %d 分钟" % PAUSE_MINUTES, x + 22, y + 94, 104, 28, "secondary",
+                           self._pause_toggle, small=True)
+        self._place_button("docs", "使用说明 ↗", x + 134, y + 94, 104, 28, "secondary",
+                           self.open_docs, small=True)
+        self._text(x + 22, y + 140, "关闭窗口 = 收起到系统托盘，守护仍在后台继续运行",
                    self.f_small, DIM, anchor="w")
 
     # ---------- 日志卡 ----------
     def _build_log_panel(self):
         cv = self.cv
-        x, y, w, h = 784, 586, 370, 186
+        x, y, w, h = 784, 622, 370, 176
         self._text(x + 22, y + 24, "运行日志", self.f_card_title, TEXT, anchor="w")
         link = self._text(x + w - 20, y + 24, "打开日志 ↗", self.f_smallish, ACCENT, anchor="e", tags=("open_log",))
         cv.tag_bind("open_log", "<Button-1>", lambda e: self.open_log())
@@ -1413,6 +1501,7 @@ class App:
             "dir": str(self.v_dir.get()),
             "fish_enabled": bool(self.v_fish.get()),
             "fish_dir": str(self.v_fish_dir.get()),
+            "autostart": bool(self.v_autostart.get()),
         }
         try:
             CONFIG_PATH.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
@@ -1437,12 +1526,26 @@ class App:
         self.log("大肥鱼看护：%s" % ("开启" if self.v_fish.get() else "关闭"))
         self.on_change()
 
+    def _on_autostart_toggle(self):
+        enable = bool(self.v_autostart.get())
+        if set_autostart(enable):
+            self.log("开机自动启动：%s" % ("已开启" if enable else "已关闭"))
+        else:
+            self.v_autostart.set(not enable)
+            sw = self._sw.get("autostart")
+            if sw:
+                self.cv.itemconfigure(sw["item"], image=sw["photos"][bool(self.v_autostart.get())])
+            self.log("[警告] 开机自启动设置失败（无法写入当前用户启动项）")
+        self.on_change()
+
     def _toggle_enabled(self, enable=None):
         if enable is None:
             enable = not bool(self.v_enabled.get())
         enable = bool(enable)
         if enable == bool(self.v_enabled.get()) and enable == self.enabled_now:
             return
+        if not enable:
+            self._pause_until = 0.0
         self.v_enabled.set(enable)
         self.enabled_now = enable
         self.cv.itemconfigure(self._i_main_sw, image=self._sw_photos_main[enable])
@@ -1450,6 +1553,38 @@ class App:
         self._save_config()
         self.next_scan_at = 0
         self._kick()
+
+    def _pause_toggle(self, minutes=PAUSE_MINUTES):
+        now = time.time()
+        if self._pause_until and now < self._pause_until:
+            self._pause_until = 0.0
+            self.log("临时暂停已取消，守护恢复运行")
+        else:
+            if not bool(self.v_enabled.get()):
+                self.log("守护总开关已关闭，无需临时暂停")
+                return
+            self._pause_until = now + minutes * 60
+            self.log("临时暂停守护 %d 分钟（至 %s 自动恢复）"
+                     % (minutes, time.strftime("%H:%M", time.localtime(self._pause_until))))
+        self._kick()
+
+    def _refresh_pause_button(self, now=None):
+        btn = self._btns.get("pause")
+        if not btn:
+            return
+        now = time.time() if now is None else now
+        paused = bool(self._pause_until and now < self._pause_until)
+        if self._pause_btn_state == paused:
+            return
+        self._pause_btn_state = paused
+        self.cv.itemconfigure(btn["text"], text="恢复守护" if paused else "暂停 %d 分钟" % PAUSE_MINUTES)
+
+    def open_docs(self):
+        try:
+            import webbrowser
+            webbrowser.open(REPO_URL + "#readme")
+        except Exception:
+            pass
 
     # ------------------------------------------------------------------
     # 电源状态
@@ -1576,6 +1711,14 @@ class App:
                 if self._sleep_issued:
                     self.log("已从睡眠/休眠中唤醒，空闲倒计时重来")
                 self._sleep_issued = False
+            if self._pause_until and now >= self._pause_until:
+                self._pause_until = 0.0
+                self.log("临时暂停结束，守护自动恢复")
+                if self.tray and self.tray_active:
+                    try:
+                        self.tray.balloon("DSH 息屏守护", "临时暂停已结束，守护已恢复运行。")
+                    except Exception:
+                        pass
             self._prev_tick_wall = now
             if self.next_scan_at is None or now >= self.next_scan_at:
                 self._scan(now)
@@ -1593,6 +1736,7 @@ class App:
 
     def _evaluate(self, now):
         enabled = bool(self.v_enabled.get())
+        paused = bool(self._pause_until and now < self._pause_until)
         auto_sleep = bool(self.v_auto.get())
         keep_busy = bool(self.v_keep.get())
         action = str(self.v_action.get())
@@ -1605,7 +1749,7 @@ class App:
             self._locked_at = None
             self.idle_since = time.time()
             self._last_reset_log = now
-        if enabled and self.idle_since is not None and not self.busy and auto_sleep and last_input_wall is not None:
+        if enabled and not paused and self.idle_since is not None and not self.busy and auto_sleep and last_input_wall is not None:
             if last_input_wall > self.idle_since + 0.5:
                 before = now - self.idle_since
                 self.idle_since = now
@@ -1630,15 +1774,25 @@ class App:
                       detail="检测到键鼠操作后重新开始空闲倒计时",
                       idle_val="已锁屏", idle_sub="等待键鼠操作", idle_color=INDIGO,
                       tip="DSH 息屏守护 · 已锁屏")
-        elif not enabled:
+        elif not enabled or paused:
             self._apply_flags(ES_CONTINUOUS)
             self.idle_since = None
-            st.update(pill_text="已暂停", pill_color="#8fa3c4", dot="#8fa3c4",
-                      main="已暂停", sub="守护已关闭",
-                      headline="已暂停守护",
-                      detail="不干预屏幕与休眠，交给系统电源计划",
-                      idle_val="—", idle_sub="守护已暂停", idle_color=DIM,
-                      tip="DSH 息屏守护 · 已暂停")
+            if paused and enabled:
+                until = time.strftime("%H:%M", time.localtime(self._pause_until))
+                remain = max(0, int(self._pause_until - now))
+                st.update(pill_text="暂停中", pill_color="#8fa3c4", dot="#8fa3c4",
+                          main="暂停中", sub="%s 后恢复 · 至 %s" % (_fmt_clock(remain), until),
+                          headline="临时暂停守护",
+                          detail="暂停期间不干预屏幕与休眠，到点或点「恢复守护」后继续",
+                          idle_val="—", idle_sub="至 %s 自动恢复" % until, idle_color=DIM,
+                          tip="DSH 息屏守护 · 暂停中（%s 后恢复）" % _fmt_clock(remain))
+            else:
+                st.update(pill_text="已暂停", pill_color="#8fa3c4", dot="#8fa3c4",
+                          main="已暂停", sub="守护已关闭",
+                          headline="已暂停守护",
+                          detail="不干预屏幕与休眠，交给系统电源计划",
+                          idle_val="—", idle_sub="守护已暂停", idle_color=DIM,
+                          tip="DSH 息屏守护 · 已暂停")
         elif self.busy:
             self.idle_since = None
             if keep_busy:
@@ -1768,6 +1922,7 @@ class App:
         self._set_tile("scan", _fmt_clock(remain_scan), "每 %d 分钟校验 · 上次 %s" % (scan_min, last_txt),
                        color=INDIGO)
         self._set_tooltip(st["tip"])
+        self._refresh_pause_button(now)
 
     def _active_detail(self):
         if not self.active:
@@ -1876,6 +2031,8 @@ class App:
                     self.force_scan()
                 elif cmd == "toggle":
                     self._toggle_enabled(None)
+                elif cmd == "pause":
+                    self._pause_toggle()
                 elif cmd == "quit":
                     self._quit()
                     return
@@ -2020,6 +2177,19 @@ def _wake_existing_window() -> bool:
 
 def main():
     global _GUARD_HANDLE
+    if "--version" in sys.argv or "-V" in sys.argv:
+        print("DSH 息屏守护 v%s" % APP_VERSION)
+        return
+    if "--help" in sys.argv or "-h" in sys.argv:
+        print("DSH 息屏守护 v%s" % APP_VERSION)
+        print("用法：pythonw dsh_keep_awake.py [选项]")
+        print("  （无参数）        启动守护与窗口（收起到系统托盘后台运行）")
+        print("  --check           输出各来源会话活跃情况 JSON 后退出")
+        print("  --version, -V     显示版本号")
+        print("  --make-icon       重新生成 dsh_keep_awake.ico")
+        print("  --help, -h        显示本帮助")
+        print("项目主页：%s" % REPO_URL)
+        return
     if "--make-icon" in sys.argv:
         _ensure_icon(force=True)
         print("icon written:", ICON_PATH)
@@ -2031,6 +2201,7 @@ def main():
                               ("大肥鱼", Path(os.path.expandvars(cfg["fish_dir"])))):
             out[label] = inspect_sessions(folder, cfg["stale_minutes"] * 60)
         out["_config_scan_minutes"] = cfg.get("scan_minutes")
+        out["_version"] = APP_VERSION
         print(json.dumps(out, ensure_ascii=False, indent=1))
         return
     _ensure_icon()

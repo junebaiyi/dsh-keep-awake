@@ -1,0 +1,13 @@
+{
+ "enabled": true,
+ "keep_busy": true,
+ "auto_sleep": true,
+ "minutes": 10,
+ "scan_minutes": 5,
+ "stale_minutes": 15,
+ "action": "睡眠",
+ "reset_on_input": true,
+ "dir": "%USERPROFILE%\\.dsh\\storages\\session_projcache\\sessions",
+ "fish_enabled": true,
+ "fish_dir": "D:\\path\\to\\大肥鱼工作台\\引擎数据\\.dsh\\storages\\session_projcache\\sessions"
+}

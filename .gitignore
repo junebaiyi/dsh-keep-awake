@@ -1,0 +1,5 @@
+dsh_keep_awake.config.json
+dsh_keep_awake.log
+__pycache__/
+*.pyc
+.venv/
